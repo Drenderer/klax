@@ -68,7 +68,11 @@ class Block[K: Hashable]:
         name: Name of the computation. Only used for visualizations.
         inputs: Variables the block consumes.
         outputs: Variables the block produces.
-        fn: Callable implementing the block computation.
+        fn: Callable implementing the block computation, taking three arguments
+                - A pytree of parameters.
+                - A tuple of [`GraphFunctions`][klax.dag.GraphFunction]
+                - A tuple of input variable values (typically arrays)
+            and returns a tuple of output variable values
         uses: A tuple of [`GraphFunctionDef`][klax.dag.GraphFunctionDef]s
             defining the [`GraphFunction`][klax.dag.GraphFunction]s used by this
             Block. This is useful, if the block needs to perform a function
@@ -80,7 +84,9 @@ class Block[K: Hashable]:
     name: str
     inputs: tuple[K, ...]
     outputs: tuple[K, ...]
-    fn: Callable
+    fn: Callable[
+        [Any, tuple[GraphFunction, ...], tuple[Any, ...]], tuple[Any, ...]
+    ]
     uses: tuple[GraphFunctionDef[K], ...]
 
     def __post_init__(self):
@@ -304,9 +310,12 @@ class Graph[K: Hashable]:
         env = dict(have)
         for b in self.plan(tuple(have.keys()), want):
             block = self.blocks[b]
-            subfns = tuple(GraphFunction(params, self, d) for d in block.uses)
-            out = block.fn(params, subfns, *(env[i] for i in block.inputs))
-            for k, v in zip(block.outputs, out, strict=True):
+            subfunctions = tuple(
+                GraphFunction(params, self, d) for d in block.uses
+            )
+            input_values = tuple(env[i] for i in block.inputs)
+            output_values = block.fn(params, subfunctions, input_values)
+            for k, v in zip(block.outputs, output_values, strict=True):
                 env[k] = v
         return {w: env[w] for w in want}
 
