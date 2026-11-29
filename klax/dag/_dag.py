@@ -48,7 +48,7 @@ class GraphFunction[K: Hashable](eqx.Module):
         if len(args) != len(self.definition.inputs):
             raise TypeError(
                 f"expected {len(self.definition.inputs)} arguments "
-                f"({', '.join(map(str, self.definition.inputs))}), "
+                f"({', '.join(map(repr, self.definition.inputs))}), "
                 f"got {len(args)}"
             )
         env = self.graph.run(
@@ -68,11 +68,12 @@ class Block[K: Hashable]:
         name: Name of the computation. Only used for visualizations.
         inputs: Variables the block consumes.
         outputs: Variables the block produces.
-        fn: Callable implementing the block computation, taking three arguments
-                - A pytree of parameters.
-                - A tuple of [`GraphFunctions`][klax.dag.GraphFunction]
-                - A tuple of input variable values (typically arrays)
-            and returns a tuple of output variable values
+        fn: Callable implementing the block computation. It is called as
+            `fn(params, subfunctions, inputs)` with the pytree of parameters,
+            a tuple of [`GraphFunction`s][klax.dag.GraphFunction] (one per
+            entry of `uses`) and a tuple of input values (one per entry of
+            `inputs`). It returns a tuple of output values, one per entry of
+            `outputs`.
         uses: A tuple of [`GraphFunctionDef`][klax.dag.GraphFunctionDef]s
             defining the [`GraphFunction`][klax.dag.GraphFunction]s used by this
             Block. This is useful, if the block needs to perform a function
@@ -85,7 +86,7 @@ class Block[K: Hashable]:
     inputs: tuple[K, ...]
     outputs: tuple[K, ...]
     fn: Callable[
-        [Any, tuple[GraphFunction, ...], tuple[Any, ...]], tuple[Any, ...]
+        [Any, tuple[GraphFunction[K], ...], tuple[Any, ...]], tuple[Any, ...]
     ]
     uses: tuple[GraphFunctionDef[K], ...]
 
@@ -345,10 +346,16 @@ class GraphModel[K: Hashable](eqx.Module):
         """Return a GraphFunction bound to the model's parameters.
 
         Args:
-            defn (GraphFunctionDef): _description_
+            defn (GraphFunctionDef[K]): Definition of the function in terms of
+                its input and output variables.
+
+        Raises:
+            ValueError: If the outputs can't be computed from the inputs.
 
         Returns:
-            GraphFunction: _description_
+            GraphFunction[K]: Callable taking the input values positionally and
+                returning the output value, or a tuple of output values if
+                there are several.
 
         """
         return self.graph.build_graph_function(self.params, defn)
