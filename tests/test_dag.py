@@ -13,14 +13,14 @@ def _graph():
                 name="double",
                 inputs=("x",),
                 outputs=("twice_x",),
-                fn=lambda params, subfns, x: (2 * x,),
+                fn=lambda params, subfns, x: (2 * x[0],),
                 uses=(),
             ),
             Block(
                 name="increment",
                 inputs=("twice_x",),
                 outputs=("y",),
-                fn=lambda params, subfns, twice_x: (twice_x + 1,),
+                fn=lambda params, subfns, twice_x: (twice_x[0] + 1,),
                 uses=(),
             ),
         )
@@ -47,7 +47,7 @@ def test_graph_plan_rejects_missing_and_overwritten_variables():
                 name="pair",
                 inputs=("x",),
                 outputs=("y", "z"),
-                fn=lambda params, subfns, x: (x, x),
+                fn=lambda params, subfns, x: (x[0], x[0]),
                 uses=(),
             ),
         )
@@ -65,7 +65,7 @@ def test_graph_model_does_not_retrace_for_parameter_updates():
     def scale(params, subfns, x):
         nonlocal trace_count
         trace_count += 1
-        return (params * x,)
+        return (params * x[0],)
 
     graph = Graph((Block("scale", ("x",), ("y",), scale, uses=()),))
     model = GraphModel(params=jnp.array(2.0), graph=graph)

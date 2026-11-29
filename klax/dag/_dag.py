@@ -1,6 +1,6 @@
 """Implements the core elements of a graph-based model building approach."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Hashable, Iterable
 from dataclasses import dataclass
 from functools import cached_property
 from graphlib import CycleError, TopologicalSorter
@@ -10,19 +10,15 @@ import equinox as eqx
 from jaxtyping import PyTree
 
 
-def _as_tuple(x) -> tuple:
-    return (x,) if isinstance(x, str) else tuple(x)
-
-
 @dataclass(frozen=True)
-class GraphFunctionDef:
+class GraphFunctionDef[K: Hashable]:
     """Definition of a graph function in terms of inputs to outputs."""
 
-    inputs: tuple[str, ...]
-    outputs: tuple[str, ...]
+    inputs: tuple[K, ...]
+    outputs: tuple[K, ...]
 
 
-class GraphFunction(eqx.Module):
+class GraphFunction[K: Hashable](eqx.Module):
     """A section of a [graph][klax.dag.Graph] as a pure callable.
 
     !!!Note:
@@ -35,8 +31,8 @@ class GraphFunction(eqx.Module):
     """
 
     params: PyTree
-    graph: "Graph" = eqx.field(static=True)
-    defn: GraphFunctionDef = eqx.field(static=True)
+    graph: "Graph[K]" = eqx.field(static=True)
+    definition: GraphFunctionDef[K] = eqx.field(static=True)
 
     def __call__(self, *args) -> Any:
         """Evaluate the graph function.
@@ -49,29 +45,35 @@ class GraphFunction(eqx.Module):
                 values, if the graph function has multiple outputs.
 
         """
-        if len(args) != len(self.defn.inputs):
+        if len(args) != len(self.definition.inputs):
             raise TypeError(
-                f"expected {len(self.defn.inputs)} arguments "
-                f"({', '.join(self.defn.inputs)}), got {len(args)}"
+                f"expected {len(self.definition.inputs)} arguments "
+                f"({', '.join(map(repr, self.definition.inputs))}), "
+                f"got {len(args)}"
             )
         env = self.graph.run(
             self.params,
-            have=dict(zip(self.defn.inputs, args, strict=True)),
-            want=self.defn.outputs,
+            have=dict(zip(self.definition.inputs, args, strict=True)),
+            want=self.definition.outputs,
         )
-        out = tuple(env[o] for o in self.defn.outputs)
+        out = tuple(env[o] for o in self.definition.outputs)
         return out[0] if len(out) == 1 else out
 
 
 @dataclass(frozen=True)
-class Block:
+class Block[K: Hashable]:
     """A compute node in a [graph][klax.dag.Graph].
 
     Attributes:
         name: Name of the computation. Only used for visualizations.
-        inputs: Names of the variables the block consumes.
-        outputs: Names of the variables the block produces.
-        fn: Callable implementing the block computation.
+        inputs: Variables the block consumes.
+        outputs: Variables the block produces.
+        fn: Callable implementing the block computation. It is called as
+            `fn(params, subfunctions, inputs)` with the pytree of parameters,
+            a tuple of [`GraphFunction`s][klax.dag.GraphFunction] (one per
+            entry of `uses`) and a tuple of input values (one per entry of
+            `inputs`). It returns a tuple of output values, one per entry of
+            `outputs`.
         uses: A tuple of [`GraphFunctionDef`][klax.dag.GraphFunctionDef]s
             defining the [`GraphFunction`][klax.dag.GraphFunction]s used by this
             Block. This is useful, if the block needs to perform a function
@@ -81,10 +83,12 @@ class Block:
     """
 
     name: str
-    inputs: tuple[str, ...]
-    outputs: tuple[str, ...]
-    fn: Callable
-    uses: tuple[GraphFunctionDef, ...]
+    inputs: tuple[K, ...]
+    outputs: tuple[K, ...]
+    fn: Callable[
+        [Any, tuple[GraphFunction[K], ...], tuple[Any, ...]], tuple[Any, ...]
+    ]
+    uses: tuple[GraphFunctionDef[K], ...]
 
     def __post_init__(self):
         if not self.outputs:
@@ -96,10 +100,14 @@ class Block:
 
 
 @dataclass(frozen=True)
-class Graph:
-    """A directed acyclic bipartite graph defined by multiple [`Block`s][klax.dag.Block]."""
+class Graph[K: Hashable]:
+    """A directed acyclic bipartite graph defined by multiple [`Block`s][klax.dag.Block].
 
-    blocks: tuple[Block, ...]
+    The graph is generic over the variable key type `K`. Any hashable object
+    can serve as a key, e.g. plain strings or [`Variable`][klax.dag.Variable]s.
+    """
+
+    blocks: tuple[Block[K], ...]
 
     def __post_init__(self):
         self._check_valid()
@@ -113,14 +121,15 @@ class Graph:
         return self._hash
 
     @cached_property  # stays hashable
-    def producers(self) -> dict[str, int]:
+    def producers(self) -> dict[K, int]:
         """Return the producer map.
 
         Raises:
             ValueError: If two blocks compute the same output variable.
 
         Returns:
-            dict[str, int]: Map from variables to the block that produces them.
+            dict[K, int]: Map from variables to the index of the block
+                that produces them.
 
         """
         producers = {}
@@ -163,15 +172,16 @@ class Graph:
     def _plan_cache(self) -> dict:
         return {}
 
-    def plan(self, have: Iterable[str], want: Iterable[str]) -> tuple[int, ...]:
+    def plan(self, have: Iterable[K], want: Iterable[K]) -> tuple[int, ...]:
         """Return a plan to compute `want` from `have`.
 
         A plan is a tuple of block indices in the order in which they should be
         executed.
 
         Args:
-            have (Iterable[str]): Iterable of variable names that are available.
-            want (Iterable[str]): Iterable of variable names that should be
+            have (Iterable[K]): Iterable of variables that are
+                available.
+            want (Iterable[K]): Iterable of variables that should be
                 computed.
 
         Raises:
@@ -184,7 +194,7 @@ class Graph:
                 should be executed.
 
         """
-        have, want = frozenset(_as_tuple(have)), _as_tuple(want)
+        have, want = frozenset(tuple(have)), tuple(want)
         try:
             return self._plan_cache[have, want]
         except KeyError:
@@ -192,10 +202,10 @@ class Graph:
             self._plan_cache[have, want] = result
             return result
 
-    def _plan(self, have: frozenset[str], want: tuple[str]) -> tuple[int, ...]:
+    def _plan(self, have: frozenset[K], want: tuple[K, ...]) -> tuple[int, ...]:
         required_blocks: set[int] = set()
-        seen_variables: set[str] = set()
-        missing: set[str] = set()
+        seen_variables: set[K] = set()
+        missing: set[K] = set()
         stack = list(want)
         while stack:
             v = stack.pop()
@@ -211,7 +221,8 @@ class Graph:
 
         if missing:
             raise ValueError(
-                f"cannot compute {sorted(want)}: missing {sorted(missing)}"
+                f"cannot compute {sorted(want, key=str)}: "
+                f"missing {sorted(missing, key=str)}"
             )
 
         clash = {
@@ -262,8 +273,8 @@ class Graph:
             raise ValueError(f"recursive sub-graph use: {cycle}") from e
 
     def build_graph_function(
-        self, params: PyTree, defn: GraphFunctionDef
-    ) -> GraphFunction:
+        self, params: PyTree, defn: GraphFunctionDef[K]
+    ) -> GraphFunction[K]:
         """Build a GraphFunction bound to the given parameters.
 
         Args:
@@ -281,62 +292,70 @@ class Graph:
     def run(
         self,
         params: PyTree,
-        have: dict[str, Any],
-        want: tuple[str, ...],
-    ) -> dict:
+        have: dict[K, Any],
+        want: tuple[K, ...],
+    ) -> dict[K, Any]:
         """Execute a graph computation.
 
         Args:
             params (PyTree): Container of parameters.
-            have (dict[str, Any]): Avialable inputs in a dictionary, mapping
-                each variable name to the corresponding input object.
-            want (tuple[str, ...]): Sequence of variables to compute.
+            have (dict[K, Any]): Avialable inputs in a dictionary, mapping
+                each variable to the corresponding input object.
+            want (tuple[K, ...]): Sequence of variables to compute.
 
         Returns:
-            dict: A dictionary mapping the names of the variables in want to
+            dict: A dictionary mapping the variables in want to
                 their computed values.
 
         """
         env = dict(have)
-        want = _as_tuple(want)
         for b in self.plan(tuple(have.keys()), want):
             block = self.blocks[b]
-            subfns = tuple(GraphFunction(params, self, d) for d in block.uses)
-            out = block.fn(params, subfns, *(env[i] for i in block.inputs))
-            for k, v in zip(block.outputs, out, strict=True):
+            subfunctions = tuple(
+                GraphFunction(params, self, d) for d in block.uses
+            )
+            input_values = tuple(env[i] for i in block.inputs)
+            output_values = block.fn(params, subfunctions, input_values)
+            for k, v in zip(block.outputs, output_values, strict=True):
                 env[k] = v
         return {w: env[w] for w in want}
 
 
-class GraphModel(eqx.Module):
+class GraphModel[K: Hashable](eqx.Module):
     """Parameters bound to a graph."""
 
     params: PyTree
-    graph: Graph = eqx.field(static=True)
+    graph: Graph[K] = eqx.field(static=True)
 
-    def run(self, have: dict, want: tuple[str, ...]) -> dict:
+    def run(self, have: dict[K, Any], want: tuple[K, ...]) -> dict[K, Any]:
         """Execute a graph computation.
 
         Args:
-            have (dict[str, Any]): Avialable inputs in a dictionary, mapping
-                each variable name to the corresponding input object.
-            want (tuple[str, ...]): Sequence of variables to compute.
+            have (dict[K, Any]): Avialable inputs in a dictionary,
+                mapping each variable to the corresponding input object.
+            want (tuple[K, ...]): Sequence of variables to compute.
 
         Returns:
-            dict: A dictionary mapping the names of the variables in want to
+            dict: A dictionary mapping the variables in want to
                 their computed values.
 
         """
         return self.graph.run(self.params, have, want)
 
-    def function(self, defn: GraphFunctionDef) -> GraphFunction:
+    def function(self, defn: GraphFunctionDef[K]) -> GraphFunction[K]:
         """Return a GraphFunction bound to the model's parameters.
 
         Args:
-            defn (GraphFunctionDef): _description_
+            defn (GraphFunctionDef[K]): Definition of the function in terms of
+                its input and output variables.
+
+        Raises:
+            ValueError: If the outputs can't be computed from the inputs.
 
         Returns:
-            GraphFunction: _description_
+            GraphFunction[K]: Callable taking the input values positionally and
+                returning the output value, or a tuple of output values if
+                there are several.
 
         """
         return self.graph.build_graph_function(self.params, defn)
