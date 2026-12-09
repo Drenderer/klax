@@ -1,20 +1,51 @@
+"""Graphviz and Mermaid visualizations of a [`Graph`][klax.dag.Graph].
+
+The visualizations work with any hashable variable keys, which are labeled by
+`str(key)`. Keys declared with [`Variable`][klax.dag.Variable] get a richer
+label: `name (space): type`, with the type grayed out and the space omitted if
+not given.
+"""
+
 import html
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable
 from dataclasses import dataclass
 
-from ._dag import Graph, GraphFunctionDef, _as_tuple
+from ._dag import Graph, GraphFunctionDef
+from ._dag_builder import VariableKey, _type_name
 
 # (edge/border color, light fill color) pairs, one per subfunction.
 _PALETTE = (
-    ("#d62728", "#f8d4d4"),  # red
-    ("#1f77b4", "#d3e5f4"),  # blue
-    ("#2ca02c", "#d6efd6"),  # green
-    ("#ff7f0e", "#fde3c8"),  # orange
-    ("#9467bd", "#e6dcf0"),  # purple
-    ("#17becf", "#d0f0f4"),  # cyan
+    ("#C24C4C", "#E8BDBD"),
+    ("#688FC6", "#C7D5EA"),
+    ("#F6A315", "#FCDDA8"),
+    ("#16A48A", "#95F1E0"),
+    ("#5671A5", "#C0CADE"),
+    ("#DC7831", "#F2CDB3"),
 )
 
 _Palette = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class _Label:
+    """Display parts of a variable key."""
+
+    name: str
+    space: str | None = None
+    type: str | None = None
+
+    @property
+    def plain(self) -> str:
+        """`name (space)`, without the type."""
+        return (
+            self.name if self.space is None else f"{self.name} ({self.space})"
+        )
+
+
+def _label(key: Hashable) -> _Label:
+    if isinstance(key, VariableKey):
+        return _Label(key.name, key.space, _type_name(key.type))
+    return _Label(str(key))
 
 
 @dataclass(frozen=True)
@@ -29,31 +60,27 @@ class _VizInfo:
     # block index -> (use index, subfunction, palette) per subfunction it uses.
     block_uses: dict[int, list[tuple[int, GraphFunctionDef, _Palette]]]
     # variable -> palette of the first subfunction it is an input/output of.
-    variable_colors: dict[str, _Palette]
+    variable_colors: dict[Hashable, _Palette]
     # (subfunction output, using block index, palette, use index).
-    subfunction_links: list[tuple[str, int, _Palette, int]]
+    subfunction_links: list[tuple[Hashable, int, _Palette, int]]
     # All variables in a stable drawing order.
-    variable_names: list[str]
+    variables: list[Hashable]
 
     def is_inactive(self, block_index: int) -> bool:
         return self.active is not None and block_index not in self.active
 
 
-def _collect(
-    graph: Graph,
-    have: Iterable[str],
-    want: Iterable[str] | str | None,
+def _collect[K: Hashable](
+    graph: Graph[K],
+    have: Iterable[K],
+    want: Iterable[K] | None,
 ) -> _VizInfo:
-    active = (
-        None
-        if want is None
-        else set(graph.plan(_as_tuple(have), _as_tuple(want)))
-    )
+    active = None if want is None else set(graph.plan(have, want))
 
     subfunction_blocks: dict[int, list[_Palette]] = {}
     block_uses: dict[int, list[tuple[int, GraphFunctionDef, _Palette]]] = {}
-    variable_colors: dict[str, _Palette] = {}
-    subfunction_links: list[tuple[str, int, _Palette, int]] = []
+    variable_colors: dict[Hashable, _Palette] = {}
+    subfunction_links: list[tuple[Hashable, int, _Palette, int]] = []
 
     for subfunction_index, ((block_index, use_index), plan) in enumerate(
         graph._subplans.items()
@@ -74,14 +101,13 @@ def _collect(
                 (variable, block_index, palette, use_index)
             )
 
-    variable_names: list[str] = []
+    # A dict keeps insertion order and gives O(1) membership checks.
+    variables: dict[Hashable, None] = {}
     for block in graph.blocks:
         for variable in (*block.inputs, *block.outputs):
-            if variable not in variable_names:
-                variable_names.append(variable)
+            variables.setdefault(variable)
     for variable in variable_colors:
-        if variable not in variable_names:
-            variable_names.append(variable)
+        variables.setdefault(variable)
 
     return _VizInfo(
         active=active,
@@ -89,27 +115,30 @@ def _collect(
         block_uses=block_uses,
         variable_colors=variable_colors,
         subfunction_links=subfunction_links,
-        variable_names=variable_names,
+        variables=list(variables),
     )
 
 
 def _uses_text(use_index: int, subfunction: GraphFunctionDef) -> str:
     return (
-        f"uses ƒ{use_index}: {', '.join(subfunction.inputs)} → "
-        f"{', '.join(subfunction.outputs)}"
+        f"uses ƒ{use_index}: "
+        f"{', '.join(_label(v).plain for v in subfunction.inputs)} → "
+        f"{', '.join(_label(v).plain for v in subfunction.outputs)}"
     )
 
 
-def to_dot(
-    graph: Graph,
-    have: Iterable[str] = (),
-    want: Iterable[str] | str | None = None,
+def to_dot[K: Hashable](
+    graph: Graph[K],
+    have: Iterable[K] = (),
+    want: Iterable[K] | None = None,
 ) -> str:
     """Return a Graphviz DOT description of a `Graph`, flowing top to bottom.
 
     Drawing conventions:
-      * Variables are ellipses. Variables that no block produces (the graph's
-        free inputs) are filled gray.
+      * Variables are rounded boxes, labeled `name (space): type` for keys declared
+        with [`Variable`][klax.dag.Variable] and `str(key)` otherwise.
+        Variables that no block produces (the graph's free inputs) are filled
+        gray.
       * Blocks are boxes.
       * Every subfunction a block uses gets its own color. The using block
         shows one colored row per subfunction ("uses ƒ0: x -> H"). The blocks
@@ -122,17 +151,29 @@ def to_dot(
         execute are drawn dashed and gray.
 
     Args:
-        graph (Graph): The graph to draw.
-        have (Iterable[str]): Names of the supplied variables (only used
-            together with `want`).
-        want (Iterable[str] | str | None): Names of the requested variables,
-            or None to draw everything as active.
+        graph (Graph[K]): The graph to draw.
+        have (Iterable[K]): The supplied variables (only used together with
+            `want`).
+        want (Iterable[K] | None): The requested variables, or None to draw
+            everything as active.
 
     Returns:
         str: The DOT source.
 
     """
     info = _collect(graph, have, want)
+    # Generated ids, since keys need not be strings.
+    variable_ids = {
+        variable: f"v{index}" for index, variable in enumerate(info.variables)
+    }
+
+    def variable_label(variable: Hashable) -> str:
+        """HTML-like label `name (space): type`, with the type in gray."""
+        label = _label(variable)
+        text = html.escape(label.plain, quote=False)
+        if label.type is not None:
+            text += f'<font color="gray">: {html.escape(label.type, quote=False)}</font>'
+        return f"<{text}>"
 
     def quote(value: object) -> str:
         """Quote a string for use as a DOT id or plain attribute value."""
@@ -164,16 +205,18 @@ def to_dot(
     ]
 
     # ---- variable nodes ---------------------------------------------------
-    for variable in info.variable_names:
-        attributes = ["shape=ellipse", f"label={quote(variable)}"]
+    for variable in info.variables:
+        attributes = ["shape=box", f"label={variable_label(variable)}"]
         if variable not in graph.producers:
-            attributes += ["style=filled", "fillcolor=lightgray"]
+            attributes += ['style="rounded,filled"', "fillcolor=lightgray"]
+        else:
+            attributes.append("style=rounded")
         if variable in info.variable_colors:
             attributes += [
                 f"color={quote(info.variable_colors[variable][0])}",
                 "penwidth=2.5",
             ]
-        lines.append(f"  {quote('v:' + variable)} [{', '.join(attributes)}];")
+        lines.append(f"  {variable_ids[variable]} [{', '.join(attributes)}];")
 
     # ---- block nodes and their edges --------------------------------------
     for block_index, block in enumerate(graph.blocks):
@@ -207,15 +250,19 @@ def to_dot(
         lines.append(f"  {quote(block_id)} [{', '.join(attributes)}];")
 
         for variable in block.inputs:
-            lines.append(format_edge("v:" + variable, block_id, block_index))
+            lines.append(
+                format_edge(variable_ids[variable], block_id, block_index)
+            )
         for variable in block.outputs:
-            lines.append(format_edge(block_id, "v:" + variable, block_index))
+            lines.append(
+                format_edge(block_id, variable_ids[variable], block_index)
+            )
 
     # ---- "uses" links: subfunction output -> using block -------------------
     # constraint=false keeps these edges from distorting the top-to-bottom layout.
     for variable, block_index, (color, _), use_index in info.subfunction_links:
         lines.append(
-            f"  {quote('v:' + variable)} -> {quote(f'b{block_index}')} "
+            f"  {variable_ids[variable]} -> {quote(f'b{block_index}')} "
             f"[color={quote(color)}, style=dashed, constraint=false, "
             f"label={quote(f'ƒ{use_index}')}, fontcolor={quote(color)}];"
         )
@@ -242,16 +289,17 @@ def _mermaid_text(value: str) -> str:
     return value.translate(_MERMAID_ESCAPES)
 
 
-def to_mermaid(
-    graph: Graph,
-    have: Iterable[str] = (),
-    want: Iterable[str] | str | None = None,
+def to_mermaid[K: Hashable](
+    graph: Graph[K],
+    have: Iterable[K] = (),
+    want: Iterable[K] | None = None,
 ) -> str:
     """Return a Mermaid flowchart description of a `Graph`, flowing top to bottom.
 
     The drawing conventions match [`to_dot`][klax.dag.to_dot]:
-      * Variables are rounded (stadium) nodes. Variables that no block
-        produces (the graph's free inputs) are filled gray.
+      * Variables are rounded (stadium) nodes, labeled like in `to_dot`.
+        Variables that no block produces (the graph's free inputs) are filled
+        gray.
       * Blocks are boxes.
       * Every subfunction a block uses gets its own color. The using block
         lists one row per subfunction ("uses ƒ0: x → H"). The blocks that make
@@ -274,11 +322,11 @@ def to_mermaid(
     wrap it in a ```` ```mermaid ```` code fence.
 
     Args:
-        graph (Graph): The graph to draw.
-        have (Iterable[str]): Names of the supplied variables (only used
-            together with `want`).
-        want (Iterable[str] | str | None): Names of the requested variables,
-            or None to draw everything as active.
+        graph (Graph[K]): The graph to draw.
+        have (Iterable[K]): The supplied variables (only used together with
+            `want`).
+        want (Iterable[K] | None): The requested variables, or None to draw
+            everything as active.
 
     Returns:
         str: The Mermaid source.
@@ -286,11 +334,20 @@ def to_mermaid(
     """
     info = _collect(graph, have, want)
 
-    # Generated ids, since variable names may not be valid Mermaid ids.
+    # Generated ids, since keys need not be valid Mermaid ids.
     variable_ids = {
-        variable: f"v{index}"
-        for index, variable in enumerate(info.variable_names)
+        variable: f"v{index}" for index, variable in enumerate(info.variables)
     }
+
+    def variable_label(variable: Hashable) -> str:
+        """Label `name (space): type`, with the type in gray."""
+        label = _label(variable)
+        text = _mermaid_text(label.plain)
+        if label.type is not None:
+            text += (
+                f"<span style='color:gray'>: {_mermaid_text(label.type)}</span>"
+            )
+        return text
 
     lines = ["flowchart TB"]
     node_styles: list[str] = []
@@ -319,9 +376,9 @@ def to_mermaid(
         edge_count += 1
 
     # ---- variable nodes ---------------------------------------------------
-    for variable in info.variable_names:
+    for variable in info.variables:
         variable_id = variable_ids[variable]
-        lines.append(f'  {variable_id}(["{_mermaid_text(variable)}"])')
+        lines.append(f'  {variable_id}(["{variable_label(variable)}"])')
         if variable not in graph.producers:
             free_nodes.append(variable_id)
         if variable in info.variable_colors:
