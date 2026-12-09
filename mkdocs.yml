@@ -45,7 +45,11 @@ markdown_extensions:
   - admonition
   - pymdownx.arithmatex:
       generic: true
-  - pymdownx.superfences # Apperently enables type annotations
+  - pymdownx.superfences: # Apperently enables type annotations
+      custom_fences: # Render ```mermaid code blocks as diagrams.
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
   - toc:
       permalink: "¤" # Adds a clickable permalink to each section heading
       toc_depth: 4
